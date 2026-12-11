@@ -27,7 +27,9 @@ serde = { version = "1", features = ["derive"] }
 # `test-util` gives the cheap KDF parameters, without which every target that
 # touches a vault would spend its whole budget inside Argon2 instead of in the
 # parser we are trying to break.
+# The package was renamed for crates.io; the library is still `secret_manager`.
 [dependencies.secret-manager]
+package = "freedesktop-secret-manager"
 path = ".."
 features = ["fuzzing", "test-util"]
 

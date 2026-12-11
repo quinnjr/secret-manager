@@ -336,6 +336,8 @@ pub(crate) fn peer_uid(stream: &UnixStream) -> Result<u32, ProtocolError> {
 
 /// The peer's pid, for callers comparing processes rather than users: the
 /// import probe checks the bus-name owner against the control socket's peer.
+/// That probe is the CLI's, so the PAM build has no caller.
+#[cfg(feature = "daemon")]
 pub(crate) fn peer_pid(stream: &UnixStream) -> Result<i32, ProtocolError> {
     peer_cred(stream).map(|cred| cred.pid)
 }
