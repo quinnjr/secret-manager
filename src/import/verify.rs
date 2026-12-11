@@ -646,9 +646,12 @@ pub(crate) fn md5(bytes: &[u8]) -> Md5Hash {
     }
     msg.extend_from_slice(&bit_len.to_le_bytes());
 
-    for chunk in msg.chunks_exact(64) {
+    // `chunks`, not `chunks_exact`: the padding above makes `msg` a whole
+    // number of 64-byte blocks, so they agree, and clippy's preferred
+    // `as_chunks` needs Rust 1.88 against the 1.85 the README promises.
+    for chunk in msg.chunks(64) {
         let mut m = [0u32; 16];
-        for (i, word) in chunk.chunks_exact(4).enumerate() {
+        for (i, word) in chunk.chunks(4).enumerate() {
             m[i] = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
         }
         let [mut a, mut b, mut c, mut d] = state;

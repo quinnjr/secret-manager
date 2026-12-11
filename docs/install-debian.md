@@ -110,6 +110,22 @@ It also removes the PKCS#11 provider, with the consequences above, and APT
 will pull in several GNOME packages as dependents — read what it proposes
 before agreeing.
 
+**Purging deletes secret-manager's activation file too.** Both packages
+install `/usr/share/dbus-1/services/org.freedesktop.secrets.service`;
+`make install` overwrites gnome-keyring's copy in place, but dpkg still
+records the path as gnome-keyring's and removes it with the package. The
+bus then has nothing to activate for the name. Put it back afterwards
+(`sudo make install` again does the same):
+
+```sh
+sudo install -Dm644 dist/org.freedesktop.secrets.service \
+    /usr/share/dbus-1/services/org.freedesktop.secrets.service
+```
+
+Remove any per-user override in `~/.local/share/dbus-1/services/` that still
+names `gnome-keyring-daemon.service`, too: it outranks the system file and
+routes the name to a unit that no longer exists.
+
 ### KWallet
 
 This section — `ksecretd`'s behaviour, the file paths, the PAM stack

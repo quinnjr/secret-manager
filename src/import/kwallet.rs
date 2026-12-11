@@ -1083,9 +1083,10 @@ impl<'a> Reader<'a> {
             return Err(MapDecodeError::OddStringLength { len });
         }
         let raw = self.take(len, field)?;
-        let units = raw
-            .chunks_exact(2)
-            .map(|c| u16::from_be_bytes([c[0], c[1]]));
+        // `chunks`, not `chunks_exact`: `len` is even, so they agree, and
+        // clippy's preferred `as_chunks` needs Rust 1.88 against the 1.85
+        // the README promises.
+        let units = raw.chunks(2).map(|c| u16::from_be_bytes([c[0], c[1]]));
         // `len` is the UTF-16 *byte* length, so the string holds `len / 2`
         // code units. A code unit becomes at most three UTF-8 bytes — a
         // surrogate pair is two units and four bytes, so the per-unit
