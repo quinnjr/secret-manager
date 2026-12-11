@@ -998,31 +998,7 @@ impl PrivateKeyring {
             message: e.to_string(),
         })?;
 
-        let mut bus_cmd = Command::new(program_path("dbus-daemon"));
-        bus_cmd
-            // No `--address`: the packaged session.conf listens under
-            // `/tmp`, and a socket path we chose ourselves inside a long
-            // temp directory overflows `sun_path` — a 108-byte limit that
-            // fails as "Socket name too long" and looks like a bug in
-            // dbus.
-            .args(["--session", "--nofork", "--nopidfile", "--print-address"])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .kill_on_drop(true);
-        minimal_env(&mut bus_cmd);
-        let mut bus = Reaped(Some(bus_cmd.spawn().map_err(|e| GnomeError::Spawn {
-            program: "dbus-daemon".into(),
-            message: e.to_string(),
-        })?));
-
-        let address = match read_address(&mut bus).await {
-            Ok(a) => a,
-            Err(e) => {
-                bus.reap().await;
-                return Err(e);
-            }
-        };
+        let (bus, address) = spawn_private_bus(control_dir.path()).await?;
 
         let mut started = Command::new(program_path(GNOME_KEYRING_PROGRAM));
         // Cleared first: the child must not inherit the real session's
@@ -1190,6 +1166,88 @@ impl PrivateKeyring {
 /// is bounded: a `dbus-daemon` that starts and says nothing would otherwise
 /// hang the tool here rather than at any of the places the design worried
 /// about.
+/// The private bus's configuration: a session bus with **no service
+/// directories**, so nothing on it can be D-Bus-activated.
+///
+/// It used to run the packaged `session.conf`, whose
+/// `<standard_session_servicedirs/>` makes every activation file under
+/// `/usr/share/dbus-1/services` (and `~/.local/share/dbus-1/services`, since
+/// `HOME` is passed through) live on the private bus too. Once secret-manager
+/// is installed, the file for `org.freedesktop.secrets` names *us*, so the
+/// first call [`PrivateKeyring::await_name`] made before gnome-keyring had
+/// claimed the name auto-started a secret-manager daemon on the private bus.
+/// That daemon won the name, the walk read its empty service, and every
+/// import failed with "holds no keyring named 'Login'; it holds none" —
+/// leaving an orphaned daemon behind each time. With no service directory the
+/// same call fails with `ServiceUnknown` until gnome-keyring itself takes the
+/// name, which is the retry `await_name` already does.
+///
+/// The listen address stays `unix:tmpdir=/tmp` for the reason given at the
+/// spawn site: a socket under our own long temp path overflows `sun_path`.
+/// The policy is the packaged session bus's own permissive one; the bus is
+/// reachable only by its address, which never leaves this process and its
+/// children.
+pub const PRIVATE_BUS_CONFIG: &str = r#"<!DOCTYPE busconfig PUBLIC "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+<busconfig>
+  <type>session</type>
+  <listen>unix:tmpdir=/tmp</listen>
+  <auth>EXTERNAL</auth>
+  <policy context="default">
+    <allow send_destination="*" eavesdrop="true"/>
+    <allow eavesdrop="true"/>
+    <allow own="*"/>
+  </policy>
+</busconfig>
+"#;
+
+/// Starts the private `dbus-daemon` with [`PRIVATE_BUS_CONFIG`], written into
+/// `config_dir` (a mode-0700 [`PrivateDir`]), and returns it with its address.
+async fn spawn_private_bus(config_dir: &Path) -> Result<(Reaped, String), GnomeError> {
+    let config = config_dir.join("bus.conf");
+    {
+        use std::io::Write as _;
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let io = |e: std::io::Error| GnomeError::Spawn {
+            program: "dbus-daemon configuration".into(),
+            message: e.to_string(),
+        };
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&config)
+            .map_err(io)?;
+        file.write_all(PRIVATE_BUS_CONFIG.as_bytes()).map_err(io)?;
+    }
+
+    let mut bus_cmd = Command::new(program_path("dbus-daemon"));
+    bus_cmd
+        // No `--address`: the configuration listens under `/tmp`, and a
+        // socket path we chose ourselves inside a long temp directory
+        // overflows `sun_path` — a 108-byte limit that fails as "Socket name
+        // too long" and looks like a bug in dbus.
+        .arg(format!("--config-file={}", config.display()))
+        .args(["--nofork", "--nopidfile", "--print-address"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    minimal_env(&mut bus_cmd);
+    let mut bus = Reaped(Some(bus_cmd.spawn().map_err(|e| GnomeError::Spawn {
+        program: "dbus-daemon".into(),
+        message: e.to_string(),
+    })?));
+
+    match read_address(&mut bus).await {
+        Ok(address) => Ok((bus, address)),
+        Err(e) => {
+            bus.reap().await;
+            Err(e)
+        }
+    }
+}
+
 async fn read_address(bus: &mut Reaped) -> Result<String, GnomeError> {
     let Some(stdout) = bus.0.as_mut().and_then(|c| c.stdout.take()) else {
         return Err(GnomeError::Spawn {
@@ -2802,6 +2860,49 @@ mod tests {
             return Err("dbus-daemon started and printed an empty address".into());
         }
         Ok(Bus { address, child })
+    }
+
+    /// The private bus must not D-Bus-activate anything, above all not the
+    /// `org.freedesktop.secrets` provider the system's activation files name.
+    ///
+    /// After `make install` that file names secret-manager, and with the
+    /// packaged `session.conf` the readiness probe auto-started our own daemon
+    /// on the private bus before gnome-keyring took the name: the import then
+    /// walked an empty service and refused with "holds no keyring named
+    /// 'Login'". Asserted on the bus `PrivateKeyring::start` actually spawns,
+    /// not on a copy of it: nothing is activatable, and a call to the secrets
+    /// name with nobody owning it is `ServiceUnknown` rather than a start.
+    #[tokio::test]
+    async fn the_private_bus_activates_nothing() {
+        let dir = PrivateDir::create().unwrap();
+        let (mut bus, address) = match spawn_private_bus(dir.path()).await {
+            Ok(bus) => bus,
+            Err(GnomeError::Spawn { program, message }) if program == "dbus-daemon" => {
+                println!("SKIPPED: dbus-daemon could not be started: {message}");
+                return;
+            }
+            Err(e) => panic!("the private bus did not start: {e}"),
+        };
+        let conn = Builder::address(address.as_str())
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let dbus = zbus::fdo::DBusProxy::new(&conn).await.unwrap();
+        let activatable = dbus.list_activatable_names().await.unwrap();
+        let names: Vec<&str> = activatable.iter().map(|n| n.as_str()).collect();
+        assert_eq!(names, vec!["org.freedesktop.DBus"]);
+
+        let service = ServiceProxy::builder(&conn)
+            .cache_properties(CacheProperties::No)
+            .build()
+            .await
+            .unwrap();
+        match service.collections().await {
+            Err(zbus::Error::FDO(e)) if matches!(*e, zbus::fdo::Error::ServiceUnknown(_)) => {}
+            other => panic!("expected ServiceUnknown, got {other:?}"),
+        }
+        bus.reap().await;
     }
 
     /// A prompt that behaves exactly as one does on a bus with no prompter:
