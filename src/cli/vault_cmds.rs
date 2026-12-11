@@ -90,6 +90,35 @@ pub fn init(collection: &str) -> Result<(), CliError> {
     Ok(())
 }
 
+/// The collection id `name` stands for: itself when `<name>.vault` exists,
+/// otherwise whatever `aliases.toml` maps it to.
+///
+/// `--collection` defaults to `default`, which is an alias as often as it is
+/// an id: `sm import --set-default` points it at the imported collection and
+/// writes no `default.vault`, so `sm unlock` looked for a file that was never
+/// going to exist and failed straight after the import that told the user
+/// the alias was set. The daemon takes the id literally, so the name is
+/// resolved here, from the same vault directory the header is read from —
+/// nothing about it comes from the socket. An id with a file wins over an
+/// alias of the same name, so no setup that already worked changes meaning.
+fn resolve_collection(config: &Config, name: String) -> Result<String, CliError> {
+    if config.vault.dir.join(format!("{name}.vault")).exists() {
+        return Ok(name);
+    }
+    let aliases = load_aliases(&config.vault.dir).map_err(|e| {
+        CliError::Failed(format!(
+            "{}: {e}",
+            config.vault.dir.join("aliases.toml").display()
+        ))
+    })?;
+    match aliases.get(&name) {
+        // The target is a path component too, so it gets the same check the
+        // argument did.
+        Some(target) => validated_collection_id(target),
+        None => Ok(name),
+    }
+}
+
 /// Salt and Argon2 parameters of a collection, read from the vault file's
 /// header. Deriving from the file rather than asking the daemon means no
 /// process that merely answers the control socket can choose the salt or the
@@ -147,9 +176,13 @@ pub fn control(req: Request) -> Result<Response, CliError> {
 }
 
 pub fn lock(collection: Option<String>) -> Result<(), CliError> {
-    let collection = collection
-        .map(|c| validated_collection_id(&c))
-        .transpose()?;
+    let collection = match collection {
+        Some(c) => {
+            let c = validated_collection_id(&c)?;
+            Some(resolve_collection(&load_config()?, c)?)
+        }
+        None => None,
+    };
     control(Request::Lock { collection })?;
     println!("Locked.");
     Ok(())
@@ -158,6 +191,7 @@ pub fn lock(collection: Option<String>) -> Result<(), CliError> {
 pub fn unlock(collection: String) -> Result<(), CliError> {
     let collection = validated_collection_id(&collection)?;
     let config = load_config()?;
+    let collection = resolve_collection(&config, collection)?;
     let (salt, kdf) = header_params(&config, &collection)?;
     let password = read_password(&format!("Password for '{collection}'"))?;
     let key = crypto::derive_key(password.as_bytes(), &salt, kdf)

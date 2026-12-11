@@ -55,6 +55,48 @@ async fn status_unlock_lock_change_password() {
         .code(2);
 }
 
+/// `sm import --set-default` leaves `default` an alias with no
+/// `default.vault` behind it, so `sm unlock` with its default argument has to
+/// follow the alias the import just reported setting. An alias to a
+/// collection is resolved by `unlock` and `lock` alike; a real collection id
+/// still means itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unlock_and_lock_follow_an_alias_with_no_vault_of_its_own() {
+    let fx = Fixture::start().await;
+    fx.sm()
+        .args(["init", "--collection", "login"])
+        .write_stdin("loginpw\n")
+        .assert()
+        .success();
+    let vault_dir = fx.data_dir.path().join("secret-manager");
+    std::fs::write(
+        vault_dir.join("aliases.toml"),
+        "[aliases]\ndefault = \"default\"\npersonal = \"login\"\n",
+    )
+    .unwrap();
+    fx.sm().arg("reload").assert().success();
+
+    fx.sm()
+        .args(["unlock", "--collection", "personal"])
+        .write_stdin("loginpw\n")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("Unlocked 'login'"));
+    assert!(!secret_manager::dbus::state::collection_is_locked(&fx.daemon.state, "login").await);
+    // The alias did not leak onto the collection that owns the id `default`.
+    assert!(secret_manager::dbus::state::collection_is_locked(&fx.daemon.state, "default").await);
+
+    fx.sm()
+        .args(["lock", "--collection", "personal"])
+        .assert()
+        .success();
+    assert!(secret_manager::dbus::state::collection_is_locked(&fx.daemon.state, "login").await);
+
+    // `default.vault` exists, so `default` is the collection, not an alias.
+    fx.sm().arg("unlock").write_stdin("pw\n").assert().success();
+    assert!(!secret_manager::dbus::state::collection_is_locked(&fx.daemon.state, "default").await);
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unreachable_daemon_exits_3() {
     let fx = Fixture::start().await;

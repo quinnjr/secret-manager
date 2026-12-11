@@ -36,12 +36,20 @@
 //! already running", and the entire point here is that we want a fresh one on
 //! a bus of our own.
 //!
-//! **The stdin terminator is a newline, and it is stripped.** A keyring
-//! created by feeding `abc\n` to `--unlock` is unlocked by a later `--unlock`
-//! fed a bare `abc`, so the reader stops at the first newline and does not
-//! keep it. [`PrivateKeyring::start`] writes the password followed by `\n` and
-//! closes the pipe, which satisfies a newline-terminated reader and an
-//! EOF-terminated one identically.
+//! **The password is read to EOF, and a newline is part of it.** This file
+//! used to say the reader stopped at a newline and stripped it, and
+//! [`PrivateKeyring::start`] wrote the password followed by `\n` on that
+//! basis. Against gnome-keyring 50.0 on Ubuntu 26.04 it does not: a
+//! `login.keyring` whose password is `abc` stays locked when `--unlock` is fed
+//! `abc\n` (the daemon logs `failed to unlock login keyring on startup`) and
+//! opens when it is fed a bare `abc`. The old observation came from a keyring
+//! *created* through `--unlock` with the newline, whose password therefore
+//! held it, so every later newline-terminated unlock matched — which is also
+//! why the live tests here, which make their keyring through `start` itself,
+//! could not see it. A real keyring's password was set by `pam_gnome_keyring`,
+//! a prompt, or `UnlockWithMasterPassword`, none of which adds a newline, so
+//! `start` writes the bare password and closes the pipe, exactly as
+//! `pam_gnome_keyring` does.
 
 use super::formats::{
     ITEM_TYPE_CHAINED_KEYRING_PASSWORD, ITEM_TYPE_ENCRYPTION_KEY_PASSWORD,
@@ -516,6 +524,17 @@ pub enum GnomeError {
 
     #[error("the unlock prompt for {object} was dismissed")]
     PromptDismissed { object: String },
+
+    /// The private daemon could not open the login keyring with the password
+    /// it was given. Without this the walk went on to `Service.Unlock`, whose
+    /// prompt nobody on the private bus can answer, and the run reported an
+    /// unanswerable prompt — true, and no help to someone who typed the wrong
+    /// password.
+    #[error(
+        "that password did not unlock the login keyring ({detail}); check it and run the \
+         import again"
+    )]
+    LoginPasswordRejected { detail: String },
 
     /// `Service.Unlock` returned neither the object nor a prompt. Distinct
     /// from [`GnomeError::UnanswerablePrompt`], which used to be reported
@@ -1076,14 +1095,11 @@ impl PrivateKeyring {
                 detail: "stdin was not a pipe".into(),
             });
         };
-        // Password plus the terminator its reader stops at. Assembled in one
-        // `Zeroizing` buffer so the concatenation is wiped too, not just the
-        // caller's copy.
-        let mut line = Zeroizing::new(Vec::with_capacity(password.len() + 1));
-        line.extend_from_slice(password);
-        line.push(b'\n');
+        // The bare password: the reader takes everything up to EOF, so a
+        // trailing `\n` would become part of the password and fail to open a
+        // keyring whose password has none (see the module documentation).
         let write = async {
-            stdin.write_all(&line).await?;
+            stdin.write_all(password).await?;
             stdin.flush().await?;
             Ok::<(), std::io::Error>(())
         };
@@ -1096,7 +1112,7 @@ impl PrivateKeyring {
             .map_err(|e| GnomeError::KeyringExited {
                 detail: stderr.detail(&format!("writing the password failed: {e}")),
             })?;
-        // Dropping the pipe is the EOF the reader may be waiting for.
+        // Dropping the pipe is the EOF that ends the password.
         drop(stdin);
         Ok(())
     }
@@ -1528,8 +1544,34 @@ pub async fn extract_over_private_bus(
         extract(&conn, options).await
     }
     .await;
+    // Read before `shutdown`, which reaps the child; the drain task has long
+    // since captured this line, which the daemon prints at startup.
+    let login_rejected = keyring
+        .stderr
+        .text()
+        .is_some_and(|said| said.contains(LOGIN_UNLOCK_FAILED));
+    let detail = keyring.stderr.detail("gnome-keyring-daemon refused it");
     keyring.shutdown().await;
-    result
+    match result {
+        Ok(extraction) if login_rejected && login_left_locked(&extraction) => {
+            Err(GnomeError::LoginPasswordRejected { detail })
+        }
+        other => other,
+    }
+}
+
+/// What `gnome-keyring-daemon --unlock` logs when the password it read does
+/// not open `login.keyring`. It is a log line, not an interface, so it only
+/// sharpens the message: a daemon that words it differently still produces
+/// the unanswerable-prompt report this replaces.
+const LOGIN_UNLOCK_FAILED: &str = "failed to unlock login keyring";
+
+/// Whether the walk had to leave the login keyring locked.
+fn login_left_locked(extraction: &Extraction) -> bool {
+    extraction
+        .collections
+        .iter()
+        .any(|c| c.unanswerable_prompt && c.path.rsplit('/').next() == Some("login"))
 }
 
 /// Walks a Secret Service provider on `conn`.
@@ -3787,6 +3829,131 @@ mod tests {
             "the daemon wrote into the user's own keyrings directory"
         );
         assert_eq!(std::fs::read(keyrings.join("default")).unwrap(), before);
+    }
+
+    /// The decision behind [`GnomeError::LoginPasswordRejected`], pinned
+    /// without a daemon: only the *login* keyring left locked counts, because
+    /// that is the one `--unlock`'s password is for. Another keyring behind an
+    /// unanswerable prompt is the ordinary, reported shortfall.
+    #[test]
+    fn only_a_locked_login_keyring_reads_as_a_rejected_password() {
+        let summary = |path: &str, unanswerable_prompt: bool| CollectionSummary {
+            path: path.into(),
+            label: String::new(),
+            locked: unanswerable_prompt,
+            created: 0,
+            modified: 0,
+            item_count: None,
+            unanswerable_prompt,
+        };
+        let extraction = |collections| Extraction {
+            items: Vec::new(),
+            refused: Vec::new(),
+            skipped: Vec::new(),
+            collections,
+            plain_fallback_reason: None,
+            item_type_unavailable: false,
+        };
+        let login = "/org/freedesktop/secrets/collection/login";
+        let work = "/org/freedesktop/secrets/collection/work";
+        assert!(login_left_locked(&extraction(vec![summary(login, true)])));
+        assert!(!login_left_locked(&extraction(vec![summary(login, false)])));
+        assert!(!login_left_locked(&extraction(vec![
+            summary(login, false),
+            summary(work, true),
+        ])));
+        assert!(!login_left_locked(&extraction(Vec::new())));
+    }
+
+    /// Makes `<data_home>/keyrings/login.keyring` with `password` and no
+    /// newline, the way `pam_gnome_keyring` sets one: a throwaway daemon on a
+    /// throwaway bus, fed the bare password and stopped once the file exists.
+    /// Deliberately not [`PrivateKeyring::start`], which would make the
+    /// keyring with whatever terminator it writes and so agree with itself —
+    /// the reason the newline bug survived every other live test.
+    fn make_login_keyring_bare(data_home: &Path, password: &[u8]) -> Result<(), String> {
+        let control = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let password_file = control.path().join("password");
+        std::fs::write(&password_file, password).map_err(|e| e.to_string())?;
+        let keyring_file = data_home.join(KEYRINGS_SUBDIR).join("login.keyring");
+        let status = StdCommand::new("dbus-run-session")
+            .args([
+                "--",
+                "sh",
+                "-c",
+                "gnome-keyring-daemon --foreground --components=secrets --unlock \
+                 --control-directory=\"$1\" <\"$2\" >/dev/null 2>&1 & pid=$!; \
+                 i=0; while [ ! -s \"$3\" ] && [ $i -lt 100 ]; do sleep 0.1; i=$((i+1)); done; \
+                 kill $pid; wait $pid; [ -s \"$3\" ]",
+                "sh",
+            ])
+            .arg(control.path())
+            .arg(&password_file)
+            .arg(&keyring_file)
+            .env("XDG_DATA_HOME", data_home)
+            .env_remove("GNOME_KEYRING_CONTROL")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err(format!("no login.keyring was written ({status})"))
+        }
+    }
+
+    /// The bug a real migration hit: `start` fed `password\n`, gnome-keyring
+    /// 50 kept the newline, and a login keyring whose password has none stayed
+    /// locked — reported as an unanswerable prompt. Asserted both ways round:
+    /// the right password opens it, and the wrong one is named as such.
+    #[tokio::test]
+    #[ignore = "needs a live gnome-keyring-daemon and dbus-run-session; run with `cargo test -- --ignored`"]
+    async fn a_login_keyring_set_without_a_newline_is_unlocked_and_a_wrong_password_is_named() {
+        if !programs_present(&["dbus-daemon", "dbus-run-session", GNOME_KEYRING_PROGRAM]) {
+            return;
+        }
+        let data_home = tempfile::tempdir().expect("a writable temp directory");
+        std::fs::create_dir(data_home.path().join(KEYRINGS_SUBDIR)).unwrap();
+        if let Err(e) = make_login_keyring_bare(data_home.path(), b"sm-import-bare") {
+            println!("SKIPPED: could not make a login keyring: {e}");
+            return;
+        }
+        let keyrings = data_home.path().join(KEYRINGS_SUBDIR);
+        let options = ExtractOptions {
+            prompt_timeout: Duration::from_secs(2),
+            ..Default::default()
+        };
+
+        let snapshot = KeyringSnapshot::create(&keyrings).expect("the snapshot is made");
+        let right = Zeroizing::new(b"sm-import-bare".to_vec());
+        let extraction = extract_over_private_bus(&right, &snapshot, &options)
+            .await
+            .expect("the right password extracts");
+        assert!(
+            extraction
+                .collections
+                .iter()
+                .any(|c| c.path.ends_with("/login")),
+            "the walk did not see the login keyring: {:?}",
+            extraction.collections
+        );
+        assert!(
+            !login_left_locked(&extraction),
+            "the right password left the login keyring locked: {:?}",
+            extraction.collections
+        );
+        drop(snapshot);
+
+        let snapshot = KeyringSnapshot::create(&keyrings).expect("the snapshot is made");
+        let wrong = Zeroizing::new(b"not-the-password".to_vec());
+        match extract_over_private_bus(&wrong, &snapshot, &options).await {
+            Err(GnomeError::LoginPasswordRejected { detail }) => {
+                assert!(detail.contains(LOGIN_UNLOCK_FAILED), "{detail}");
+            }
+            other => panic!("a wrong password was not named as one: {other:?}"),
+        }
     }
 
     /// `false`, with a printed reason, when one of `programs` is not on this
