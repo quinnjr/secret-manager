@@ -75,9 +75,15 @@ guest additions, and host build artifacts are for a different toolchain.
   they install as plain `/usr/bin/rustc` and `/usr/bin/cargo`, so nothing
   else on the page changes.
 
-The document now says `rustc-web cargo-web`, and explains why, because the
+The document then said `rustc-web cargo-web`, and explained why, because the
 substitution is not obvious and a reader hitting "no installation candidate"
 has no way to guess it.
+
+**Superseded by the 1.100 MSRV.** `rust-version` is now 1.100, above
+`rustc-web`'s 1.96, so the document and `vagrant/` install the upstream
+toolchain from <https://rustup.rs> as the user instead. That path has not yet
+been run on the box: the next `make vagrant-verify` is its first check, and
+this paragraph should say so once it passes.
 
 Everything else on the page was correct as written, including the multiarch
 `PAMDIR` detection via `dpkg-architecture -qDEB_HOST_MULTIARCH`, which

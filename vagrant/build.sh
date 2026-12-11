@@ -10,12 +10,17 @@ set -eu
 
 cd "$HOME/secret-manager"
 
-# The crate is edition 2024 and needs Rust >= 1.85. Debian 12's `rustc` is
-# 1.63 and `rustup` is not packaged for bookworm at all, which is why the
-# install doc says `rustc-web`/`cargo-web`. Check the version we actually
-# got rather than trusting the package name.
+# The crate's MSRV is 1.100 (`rust-version` in Cargo.toml). No Debian 12
+# package is that new — `rustc` is 1.63, `rustc-web` 1.96, and `rustup` is
+# not packaged for bookworm — so the install doc installs the upstream
+# toolchain as the user. Run that line verbatim, then check the version we
+# actually got rather than trusting the installer.
+if [ ! -x "$HOME/.cargo/bin/cargo" ]; then
+    curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+fi
+. "$HOME/.cargo/env"
 if ! command -v cargo >/dev/null 2>&1; then
-    echo "FAIL: no cargo on PATH after installing the documented packages" >&2
+    echo "FAIL: no cargo on PATH after the documented rustup install" >&2
     exit 1
 fi
 
@@ -25,11 +30,11 @@ cargo --version
 
 RUSTV="$(rustc --version | awk '{print $2}')"
 MAJOR="${RUSTV%%.*}"; REST="${RUSTV#*.}"; MINOR="${REST%%.*}"
-if [ "$MAJOR" -eq 1 ] && [ "$MINOR" -lt 85 ]; then
-    echo "FAIL: rustc $RUSTV is too old for edition 2024 (need >= 1.85)" >&2
+if [ "$MAJOR" -eq 1 ] && [ "$MINOR" -lt 100 ]; then
+    echo "FAIL: rustc $RUSTV is below the crate's MSRV (need >= 1.100)" >&2
     exit 1
 fi
-echo "rustc $RUSTV satisfies edition 2024 (>= 1.85)"
+echo "rustc $RUSTV satisfies the MSRV (>= 1.100)"
 
 echo "== make =="
 make

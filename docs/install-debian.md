@@ -3,23 +3,23 @@
 ## Build and install
 
 ```sh
-sudo apt install rustc-web cargo-web pinentry-curses pinentry-gnome3 dbus \
+sudo apt install curl ca-certificates pinentry-curses pinentry-gnome3 dbus \
     openssh-client libpam0g-dev build-essential
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
 make
 sudo make install
 ```
 
-**Why `rustc-web` and not `rustc`.** This crate is edition 2024 and needs
-Rust 1.85 or newer. Debian 12's `rustc` is 1.63, and `rustup` is not packaged
-for bookworm at all — `apt install rustup` there fails with "no installation
-candidate". `rustc-web`/`cargo-web` are Debian's newer Rust, currently 1.96,
-and they install as plain `/usr/bin/rustc` and `/usr/bin/cargo`, so nothing
-else on this page changes. Verified on Debian 12.9; see `docs/vagrant.md`,
-which checks these instructions on a real box.
+**Why the upstream toolchain.** The crate's minimum supported Rust is 1.100
+(`rust-version` in `Cargo.toml`), and no Debian package is that new: Debian
+12's `rustc` is 1.63 and its `rustc-web`/`cargo-web` are 1.96, and `rustup`
+is not packaged for bookworm at all. The installer from <https://rustup.rs>
+puts a current stable toolchain in `~/.cargo` for your user only, which is
+where `make` runs; `sudo make install` only copies files and needs no Rust.
 
-On a Debian release that packages `rustup`, that works too, as does the
-upstream toolchain from <https://rustup.rs>. Any Rust ≥ 1.85 is fine; the
-package names are the only Debian-specific part.
+On a Debian release that packages `rustup`, `sudo apt install rustup` and
+`rustup default stable` do the same. Any Rust ≥ 1.100 is fine.
 
 `PAMDIR` defaults to `/usr/lib/<multiarch-triplet>/security` on Debian and
 derivatives, auto-detected via `dpkg-architecture -qDEB_HOST_MULTIARCH`
